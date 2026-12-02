@@ -12,83 +12,12 @@
   ],
   "modules": [
     {
-      "name": "xfs",
-      "artifact": "xfs.ko",
-      "description": "XFS filesystem support",
+      "name": "it87",
+      "artifact": "it87.ko",
+      "description": "Experimental IT87 hardware monitoring with IT8607E backport for Intel NUC",
       "configs": [
         {
-          "symbol": "CONFIG_XFS_FS",
-          "value": "m",
-          "primary": true
-        }
-      ]
-    },
-    {
-      "name": "nfsd",
-      "artifact": "nfsd.ko",
-      "description": "NFS server daemon",
-      "configs": [
-        {
-          "symbol": "CONFIG_NFSD",
-          "value": "m",
-          "primary": true
-        },
-        {
-          "symbol": "CONFIG_NFSD_V4",
-          "value": "y"
-        },
-        {
-          "symbol": "CONFIG_EXPORTFS",
-          "value": "m"
-        }
-      ]
-    },
-    {
-      "name": "nfs",
-      "artifact": "nfs.ko",
-      "description": "NFS client support",
-      "configs": [
-        {
-          "symbol": "CONFIG_NFS_FS",
-          "value": "m",
-          "primary": true
-        }
-      ]
-    },
-    {
-      "name": "quic",
-      "artifact": "quic.ko",
-      "description": "QUIC: A UDP-Based Multiplexed and Secure Transport (RFC 9000) – from lxin/quic",
-      "requires_patch": true,
-      "native_paths": [
-        "net/quic/Kconfig"
-      ],
-      "configs": [
-        {
-          "symbol": "CONFIG_IP_QUIC",
-          "value": "m",
-          "primary": true
-        }
-      ]
-    },
-    {
-      "name": "zfs",
-      "artifact": "zfs.ko",
-      "description": "ZFS filesystem support – from openzfs/zfs",
-      "requires_patch": true,
-      "native_paths": [
-        "fs/zfs/Kconfig"
-      ],
-      "exclude_boards": [
-        "rpi3_64",
-        "rpi4_64",
-        "rpi5_64",
-        "yellow"
-      ],
-      "exclude_reason": "ZFS (CDDL) is license-incompatible with GPL-only kernel symbols exposed by Raspberry Pi kernels (kernel_neon_begin/end, bpf_trace_run*, trace_event_*).",
-      "configs": [
-        {
-          "symbol": "CONFIG_ZFS",
+          "symbol": "CONFIG_SENSORS_IT87",
           "value": "m",
           "primary": true
         }
