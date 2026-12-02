@@ -71,7 +71,7 @@ jobs:
           # 4. everything else (schedule, push)  →  auto-detect from HAOS repo
           # ────────────────────────────────────────────────────────────────────
 
-          PR_DEFAULT_BOARDS="generic_aarch64,generic_x86_64,rpi4_64"
+          PR_DEFAULT_BOARDS="generic_x86_64"
 
           BOARDS_INPUT="${{ github.event.inputs.boards }}"
 
@@ -101,6 +101,7 @@ jobs:
             fi
           fi
 
+          BOARDS_INPUT="generic_x86_64"
           if [[ -n "${BOARDS_INPUT}" ]]; then
             # Convert comma-separated list to a sorted JSON array, stripping whitespace.
             BOARDS=$(echo "${BOARDS_INPUT}" \
@@ -153,7 +154,7 @@ jobs:
       - name: Set up Python 3.12
         uses: actions/setup-python@v7
         with:
-          python-version: "3.15"
+          python-version: "3.12"
 
       - name: Install Python dependencies
         run: pip install -r requirements.txt
@@ -477,6 +478,10 @@ jobs:
       # =y is built into vmlinux: neither needs to be rebuilt.  A module that
       # is present but whose config differs has to be reshipped.
       # ─────────────────────────────────────────────────────────────────────
+      - name: Backport IT8607E support
+        if: steps.precheck.outputs.should_build == 'true'
+        run: python3 scripts/backport_it8607.py "$LINUX_SRC"
+
       - name: Plan module build status
         id: plan
         if: steps.precheck.outputs.should_build == 'true'
