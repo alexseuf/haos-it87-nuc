@@ -38,7 +38,7 @@ if ".num_temp_map" in s and ".num_temp_map" not in entry:
     raise SystemExit("Temperature mapping requires manual review")
 clone = entry.replace("it8603", "it8607").replace("IT8603E", "IT8607E")
 replace_once(entry, entry + "\n\t" + clone)
-replace_once("case IT8603E_DEVID:\n\t\tsio_data->type = it8603;\n\t\tbreak;", "case IT8603E_DEVID:\n\t\tsio_data->type = it8603;\n\t\tbreak;\n\tcase IT8607E_DEVID:\n\t\tsio_data->type = it8607;\n\t\tbreak;")
+replace_once("case IT8603E_DEVID:", "case IT8607E_DEVID:\n\t\tsio_data->type = it8607;\n\t\tbreak;\n\tcase IT8603E_DEVID:")
 replace_once("} else if (sio_data->type == it8603) {", "} else if (sio_data->type == it8603 || sio_data->type == it8607) {")
 p.write_text(s)
 print("IT8607E backport applied; hardware operation remains untested")
