@@ -1,5 +1,5 @@
 name: IT87 Hardware Monitor
-version: "0.1.3"
+version: "0.1.4"
 slug: it87_monitor
 description: Experimental read-only IT8607E monitoring for HAOS
 arch:
@@ -13,10 +13,18 @@ privileged:
   - SYS_MODULE
 apparmor: false
 services:
-  - mqtt:need
+  - mqtt:want
 options:
   enable_module_loading: false
   interval: 60
+  mqtt_host: ""
+  mqtt_port: 1883
+  mqtt_username: ""
+  mqtt_password: ""
 schema:
   enable_module_loading: bool
   interval: int(10,3600)
+  mqtt_host: str?
+  mqtt_port: port
+  mqtt_username: str?
+  mqtt_password: password?
