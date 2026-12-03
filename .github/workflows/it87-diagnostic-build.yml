@@ -1,0 +1,827 @@
+name: IT8607E diagnostic A (artifact only)
+
+on:
+  push:
+    branches: [it87-diagnostics]
+    paths: ['.github/workflows/it87-diagnostic-build.yml', 'scripts/backport_it8607.py']
+
+# Only run one build at a time; cancel any in-progress run for the same ref.
+concurrency:
+  group: it87-diagnostic-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  HAOS_REPO: home-assistant/operating-system
+  THIS_REPO: ${{ github.repository }}
+  MAX_VERSIONS: 1 # (Optional) Limit the number of versions to build in one run to avoid overloading CI.
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # Job 1 – Discover every board HAOS supports by listing its defconfig files.
+  # ---------------------------------------------------------------------------
+  detect-boards:
+    name: Detect supported HAOS boards
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: read
+    outputs:
+      boards: ${{ steps.detect.outputs.boards }}
+    steps:
+      - name: Fetch defconfig list from HAOS repository
+        id: detect
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Pass PR body as an env var to avoid embedding ${{ }} expressions
+          # inside the run: | block at column-0 (which terminates the YAML
+          # block scalar prematurely and causes a static YAML parse error).
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          # ── Priority order for board selection ──────────────────────────────
+          # 1. workflow_dispatch input  →  explicit user choice
+          # 2. repository_dispatch payload  →  caller-specified list
+          # 3. pull_request event  →  parse "boards: <list>" from PR body,
+          #                           fall back to default fast-CI set,
+          #                           or "all" to build every board
+          # 4. everything else (schedule, push)  →  auto-detect from HAOS repo
+          # ────────────────────────────────────────────────────────────────────
+
+          PR_DEFAULT_BOARDS="generic_x86_64"
+
+          BOARDS_INPUT="${{ github.event.inputs.boards }}"
+
+          if [[ -z "${BOARDS_INPUT}" && "${{ github.event_name }}" == "repository_dispatch" ]]; then
+            BOARDS_INPUT="${{ github.event.client_payload.boards }}"
+          fi
+
+          if [[ -z "${BOARDS_INPUT}" && "${{ github.event_name }}" == "pull_request" ]]; then
+            # Extract "boards: <value>" from the PR body (case-insensitive, first match).
+            # PR_BODY is injected via env: above to avoid YAML block-scalar issues.
+            BOARDS_INPUT=$(echo "${PR_BODY}" \
+              | grep -iE '^[[:space:]]*boards[[:space:]]*:[[:space:]]*' \
+              | head -1 \
+              | sed -E 's/^[[:space:]]*boards[[:space:]]*:[[:space:]]*//i' \
+              | tr -d '\r')
+
+            if [[ -z "${BOARDS_INPUT}" ]]; then
+              # No "boards:" line in PR body — use the default fast-CI set.
+              BOARDS_INPUT="${PR_DEFAULT_BOARDS}"
+              echo "[INFO] PR body has no 'boards:' line — using default: ${BOARDS_INPUT}"
+            elif [[ "${BOARDS_INPUT,,}" == "all" ]]; then
+              # Explicit "all" — clear the input so the auto-detect path runs below.
+              BOARDS_INPUT=""
+              echo "[INFO] PR body specifies 'all' — detecting all boards from HAOS repo."
+            else
+              echo "[INFO] PR body specifies boards: ${BOARDS_INPUT}"
+            fi
+          fi
+
+          BOARDS_INPUT="generic_x86_64"
+          if [[ -n "${BOARDS_INPUT}" ]]; then
+            # Convert comma-separated list to a sorted JSON array, stripping whitespace.
+            BOARDS=$(echo "${BOARDS_INPUT}" \
+              | tr ',' '\n' \
+              | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' \
+              | grep -v '^$' \
+              | sort \
+              | jq -R . \
+              | jq -sc .)
+            echo "boards=${BOARDS}" >> "$GITHUB_OUTPUT"
+            echo "Using explicit board list: ${BOARDS}"
+          else
+            # Query the GitHub Contents API for buildroot-external/configs/
+            RESPONSE=$(curl -fsSL \
+              -H "Authorization: Bearer ${GITHUB_TOKEN}" \
+              -H "Accept: application/vnd.github+json" \
+              -H "X-GitHub-Api-Version: 2022-11-28" \
+              "https://api.github.com/repos/${HAOS_REPO}/contents/buildroot-external/configs")
+
+            # Extract file names, keep only *_defconfig, strip the suffix.
+            BOARDS=$(echo "${RESPONSE}" \
+              | jq -r '.[].name | select(endswith("_defconfig")) | sub("_defconfig$"; "")' \
+              | sort \
+              | jq -R . \
+              | jq -sc .)
+
+            echo "boards=${BOARDS}" >> "$GITHUB_OUTPUT"
+            echo "Detected boards: ${BOARDS}"
+          fi
+
+  # ---------------------------------------------------------------------------
+  # Job 2 – Detect which HAOS versions still need to be compiled.
+  # ---------------------------------------------------------------------------
+  detect-versions:
+    name: Detect pending HAOS versions
+    needs: detect-boards
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: read
+    outputs:
+      versions: ${{ steps.detect.outputs.versions }}
+      has_versions: ${{ steps.detect.outputs.has_versions }}
+      # Subset of `versions` that must be built on ubuntu-24.04 (see the
+      # LEGACY_RUNNER_CUTOFF comment in "Detect versions to build").
+      legacy_versions: ${{ steps.detect.outputs.legacy_versions }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7.0.1
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install Python dependencies
+        run: pip install -r requirements.txt
+
+      - name: Detect versions to build
+        id: detect
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          VERSIONS="18.4"
+
+          if [[ -z "${VERSIONS}" ]]; then
+            echo "No new versions to build."
+            echo "versions=[]"        >> "$GITHUB_OUTPUT"
+            echo "legacy_versions=[]" >> "$GITHUB_OUTPUT"
+            echo "has_versions=false" >> "$GITHUB_OUTPUT"
+          else
+            # Limit to a maximum number of versions (default 5, configurable via MAX_VERSIONS).
+            MAX_VERSIONS=${MAX_VERSIONS:-5}
+            # Convert newline-separated list to a JSON array, sort by version
+            # (desc, PEP 440: 18.3 > 18.3.rc2 > 18.2), take top N.
+            JSON=$(printf '%s\n' ${VERSIONS} \
+              | python3 -c "import sys; from packaging.version import Version; limit=int('${MAX_VERSIONS}'); tags=sorted((t.strip() for t in sys.stdin if t.strip()), key=Version, reverse=True)[:limit]; print('\n'.join(tags))" \
+              | jq -R . \
+              | jq -sc .)
+            echo "versions=${JSON}"      >> "$GITHUB_OUTPUT"
+            echo "has_versions=true"     >> "$GITHUB_OUTPUT"
+            echo "Versions to build: ${JSON}"
+
+            # HAOS < 17.2 pins a Buildroot revision whose host-m4 is 1.4.20.
+            # That m4 ships gnulib headers that do not compile with the GCC 15
+            # available on ubuntu-26.04 ("error: expected identifier or '('
+            # before '_Generic'" while building host-m4), which kills
+            # `make linux-configure` before any kernel work.  HAOS 17.2 bumped
+            # Buildroot's m4 to 1.4.21, so only older versions need the
+            # ubuntu-24.04 runner (GCC 13).
+            LEGACY_RUNNER_CUTOFF="17.2"
+            LEGACY=$(echo "${JSON}" \
+              | python3 -c "import sys, json; from packaging.version import Version; cutoff = Version('${LEGACY_RUNNER_CUTOFF}'); print(json.dumps([t for t in json.load(sys.stdin) if Version(t) < cutoff]))")
+            echo "legacy_versions=${LEGACY}" >> "$GITHUB_OUTPUT"
+            echo "Legacy versions (ubuntu-24.04): ${LEGACY}"
+          fi
+
+  # ---------------------------------------------------------------------------
+  # Job 3 – Build kernel modules for every pending version × board.
+  # ---------------------------------------------------------------------------
+  build:
+    name: Build ${{ matrix.version }} / ${{ matrix.board }}
+    needs: [detect-boards, detect-versions]
+    if: needs.detect-versions.outputs.has_versions == 'true'
+    # Versions older than HAOS 17.2 fail to configure their kernel on
+    # ubuntu-26.04 (host-m4 1.4.20 vs GCC 15), so they are built on
+    # ubuntu-24.04; detect-versions computes the affected subset.
+    runs-on: ${{ contains(fromJson(needs.detect-versions.outputs.legacy_versions), matrix.version) && 'ubuntu-24.04' || 'ubuntu-26.04' }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      # Limit concurrent matrix workers to reduce runner contention and avoid
+      # heavy build jobs starving each other on network/disk bandwidth.
+      # max-parallel: 4
+      matrix:
+        version: ${{ fromJson(needs.detect-versions.outputs.versions) }}
+        board: ${{ fromJson(needs.detect-boards.outputs.boards) }}
+
+    steps:
+      - name: Checkout hasos_more_modules
+        uses: actions/checkout@v7.0.1
+
+      - name: Precheck whether this variant has anything to build
+        id: precheck
+        run: |
+          set -euo pipefail
+
+          BOARD="${{ matrix.board }}"
+          MODS_JSON=$(python3 scripts/modules_config.py --board "${BOARD}" module-names-json)
+          MOD_COUNT=$(echo "${MODS_JSON}" | python3 -c 'import sys,json; print(len(json.load(sys.stdin)))')
+
+          if [[ "${MOD_COUNT}" -eq 0 ]]; then
+            echo "[INFO] No modules configured for board '${BOARD}'. Skipping build job early."
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "[INFO] Modules requested for ${BOARD}: ${MOD_COUNT}"
+          echo "should_build=true" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout home-assistant/operating-system @ ${{ matrix.version }}
+        if: steps.precheck.outputs.should_build == 'true'
+        uses: actions/checkout@v7.0.1
+        with:
+          repository: home-assistant/operating-system
+          ref: ${{ matrix.version }}
+          path: operating-system
+          fetch-depth: 1
+          submodules: recursive
+
+      # Buildroot needs a set of host packages.
+      - name: Install host build dependencies
+        if: steps.precheck.outputs.should_build == 'true'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential cpio file flex \
+            gettext libelf-dev libglib2.0-dev libncurses-dev libssl-dev \
+            python3 python3-jinja2 quilt rsync unzip wget diffstat \
+            autoconf automake libtool pkg-config
+
+      - name: Locate kernel config for ${{ matrix.board }}
+        if: steps.precheck.outputs.should_build == 'true'
+        id: locate-config
+        run: |
+          DEFCONFIG="operating-system/buildroot-external/configs/${{ matrix.board }}_defconfig"
+
+          if [[ ! -f "${DEFCONFIG}" ]]; then
+            echo "[ERROR] Defconfig not found: ${DEFCONFIG}"
+            exit 1
+          fi
+
+          echo "Using defconfig: ${DEFCONFIG}"
+
+          # Some boards use BR2_LINUX_KERNEL_USE_CUSTOM_CONFIG with a full base
+          # config file; others use BR2_LINUX_KERNEL_USE_ARCH_DEFAULT_CONFIG and
+          # a board-level fragment ending in kernel.config.  Handle both cases.
+
+          # First, try to find a board-level kernel.config fragment in
+          # BR2_LINUX_KERNEL_CONFIG_FRAGMENT_FILES.
+          # HAOS 18+ renamed BR2_EXTERNAL_HASSOS_PATH to BR2_EXTERNAL_HAOS_PATH.
+          # Match either spelling with HA(SS)?OS.
+          EXTERNAL_RE='\$\(BR2_EXTERNAL_HA(SS)?OS_PATH\)'
+
+          KERNEL_CONFIG=$(grep 'BR2_LINUX_KERNEL_CONFIG_FRAGMENT_FILES' "${DEFCONFIG}" \
+            | grep -oE "${EXTERNAL_RE}/[^\" ]+kernel\\.config" \
+            | tail -1 \
+            | sed -E "s|${EXTERNAL_RE}|operating-system/buildroot-external|" \
+            || true)
+
+          # If no fragment was found, fall back to BR2_LINUX_KERNEL_CUSTOM_CONFIG_FILE
+          # (used by boards like khadas_vim3, odroid_c2, odroid_c4).
+          if [[ -z "${KERNEL_CONFIG}" ]]; then
+            KERNEL_CONFIG=$(grep 'BR2_LINUX_KERNEL_CUSTOM_CONFIG_FILE' "${DEFCONFIG}" \
+              | grep -oE "${EXTERNAL_RE}/[^\"]+" \
+              | sed -E "s|${EXTERNAL_RE}|operating-system/buildroot-external|" \
+              || true)
+          fi
+
+          if [[ -z "${KERNEL_CONFIG}" ]]; then
+            echo "[ERROR] Could not find a kernel config in ${DEFCONFIG}"
+            exit 1
+          fi
+
+          if [[ ! -f "${KERNEL_CONFIG}" ]]; then
+            echo "[ERROR] Kernel config fragment not found on disk: ${KERNEL_CONFIG}"
+            exit 1
+          fi
+
+          echo "config=${KERNEL_CONFIG}" >> "$GITHUB_OUTPUT"
+          echo "defconfig=${{ matrix.board }}_defconfig" >> "$GITHUB_OUTPUT"
+          echo "Found kernel config: ${KERNEL_CONFIG}"
+
+      - name: Detect architecture from defconfig
+        if: steps.precheck.outputs.should_build == 'true'
+        id: arch
+        run: |
+          DEFCONFIG="operating-system/buildroot-external/configs/${{ matrix.board }}_defconfig"
+
+          if grep -q '^BR2_x86_64=y' "${DEFCONFIG}"; then
+            echo "ARCH=x86"                         >> "$GITHUB_OUTPUT"
+            echo "CROSS_COMPILE=x86_64-linux-gnu-"  >> "$GITHUB_OUTPUT"
+            echo "arch_pkg=gcc-x86-64-linux-gnu binutils-x86-64-linux-gnu" >> "$GITHUB_OUTPUT"
+          elif grep -q '^BR2_aarch64=y' "${DEFCONFIG}"; then
+            echo "ARCH=arm64"                        >> "$GITHUB_OUTPUT"
+            echo "CROSS_COMPILE=aarch64-linux-gnu-"  >> "$GITHUB_OUTPUT"
+            echo "arch_pkg=gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu" >> "$GITHUB_OUTPUT"
+          else
+            echo "[ERROR] Unknown architecture in ${{ matrix.board }}_defconfig"
+            exit 1
+          fi
+
+      - name: Install cross-compilation toolchain
+        if: steps.precheck.outputs.should_build == 'true'
+        run: |
+          sudo apt-get install -y --no-install-recommends \
+            ${{ steps.arch.outputs.arch_pkg }}
+
+      # Cache the Buildroot download directory so the kernel source tarball and
+      # other packages are not re-downloaded on every run.  The cache key is
+      # pinned to the HAOS version because each version targets a specific
+      # kernel release; restore-keys let later jobs reuse the cache even before
+      # the exact entry has been uploaded.
+      - name: Cache Buildroot downloads (br-dl)
+        if: steps.precheck.outputs.should_build == 'true'
+        uses: actions/cache@v6
+        with:
+          path: br-dl
+          key: br-dl-${{ matrix.version }}-${{ matrix.board }}
+          restore-keys: |
+            br-dl-${{ matrix.version }}-
+            br-dl-
+
+      - name: Configure kernel source via Buildroot
+        if: steps.precheck.outputs.should_build == 'true'
+        env:
+          ARCH: ${{ steps.arch.outputs.ARCH }}
+          CROSS_COMPILE: ${{ steps.arch.outputs.CROSS_COMPILE }}
+        run: |
+          set -euo pipefail
+
+          cd operating-system
+
+          # Apply the board defconfig so Buildroot knows what to build.
+          make BR2_EXTERNAL=buildroot-external \
+               "${{ steps.locate-config.outputs.defconfig }}" \
+               2>&1 | tail -20
+
+          # ---------------------------------------------------------------
+          # Keep Buildroot on its INTERNAL toolchain, but still apply CI-safe
+          # directory overrides. Defconfigs often reference /cache paths that
+          # are unavailable on GH runners.
+          # ---------------------------------------------------------------
+          echo "[INFO] Patching output/.config for CI-safe paths (internal toolchain)..."
+
+          # Fix download/cache directories.
+          sed -i 's|^BR2_DL_DIR=.*|BR2_DL_DIR="$(TOPDIR)/../br-dl"|'         output/.config
+          sed -i 's|^BR2_CCACHE_DIR=.*|BR2_CCACHE_DIR="$(TOPDIR)/../br-cc"|'  output/.config
+
+          # Disable ccache.
+          sed -i 's|^BR2_CCACHE=y|BR2_CCACHE=n|'                              output/.config
+
+          # Force INTERNAL Buildroot toolchain symbols and clear external ones.
+          grep -q '^BR2_TOOLCHAIN_BUILDROOT=y' output/.config || echo 'BR2_TOOLCHAIN_BUILDROOT=y' >> output/.config
+          grep -q '^BR2_TOOLCHAIN_BUILDROOT_CXX=y' output/.config || echo 'BR2_TOOLCHAIN_BUILDROOT_CXX=y' >> output/.config
+          sed -i 's|^BR2_TOOLCHAIN_EXTERNAL=y|# BR2_TOOLCHAIN_EXTERNAL is not set|' output/.config
+          sed -i 's|^BR2_TOOLCHAIN_EXTERNAL_CUSTOM=y|# BR2_TOOLCHAIN_EXTERNAL_CUSTOM is not set|' output/.config
+          sed -i 's|^BR2_TOOLCHAIN_EXTERNAL_PREINSTALLED=y|# BR2_TOOLCHAIN_EXTERNAL_PREINSTALLED is not set|' output/.config
+
+          # Resolve any remaining symbol conflicts.
+          echo "[INFO] Running make olddefconfig to settle the config ..."
+          make olddefconfig 2>&1 | tail -30
+
+          echo "[INFO] Effective toolchain settings:"
+          grep -E '^BR2_TOOLCHAIN' output/.config || true
+
+          # Configure the kernel (merges all config fragments including the
+          # patched board-specific one).
+          echo "[INFO] Running make linux-configure ..."
+          make linux-configure 2>&1 | tail -60
+
+          # Locate the real kernel source directory created by linux-configure.
+          # Exclude helper trees like linux-headers and linux-firmware.
+          LINUX_SRC_REL=""
+          while IFS= read -r CANDIDATE; do
+            if [[ -f "${CANDIDATE}/Makefile" && -f "${CANDIDATE}/.config" ]]; then
+              LINUX_SRC_REL="${CANDIDATE}"
+            fi
+          done < <(
+            find output/build -maxdepth 1 -type d -name "linux-*" \
+              ! -name "linux-headers-*" \
+              ! -name "linux-firmware-*" \
+              | sort -V
+          )
+
+          if [[ -z "${LINUX_SRC_REL}" ]]; then
+            echo "[ERROR] linux source directory not found under output/build"
+            exit 1
+          fi
+
+          # Export the absolute path so subsequent steps can reference it via $LINUX_SRC.
+          echo "LINUX_SRC=${GITHUB_WORKSPACE}/operating-system/${LINUX_SRC_REL}" >> "$GITHUB_ENV"
+
+      # Some RPi kernels (HAOS 18+) ship both rp1-cfe/ (hyphen, legacy) and
+      # rp1_cfe/ (underscore, new name) under drivers/media/platform/raspberrypi/.
+      # Both directories contain identical symbols, so `make modules` links
+      # vmlinux.o twice and dies with "multiple definition" errors.
+      # Remove whichever directory is the legacy one (hyphen) when both exist.
+      - name: Deduplicate rp1-cfe / rp1_cfe driver directories (RPi kernel quirk)
+        if: steps.precheck.outputs.should_build == 'true'
+        run: |
+          RPI_MEDIA="${LINUX_SRC}/drivers/media/platform/raspberrypi"
+          if [[ -d "${RPI_MEDIA}/rp1-cfe" && -d "${RPI_MEDIA}/rp1_cfe" ]]; then
+            echo "[INFO] Both rp1-cfe/ and rp1_cfe/ found — removing legacy rp1-cfe/"
+            rm -rf "${RPI_MEDIA}/rp1-cfe"
+            # Drop the legacy entry from both Makefile (obj- line) and Kconfig
+            # (source line). olddefconfig reads Kconfig before any compilation,
+            # so both files must be cleaned up or it fails with "can't open file".
+            sed -i '/rp1-cfe/d' "${RPI_MEDIA}/Makefile" || true
+            sed -i '/rp1-cfe/d' "${RPI_MEDIA}/Kconfig"  || true
+            echo "[INFO] rp1-cfe/ removed and parent Makefile/Kconfig patched."
+          else
+            echo "[INFO] No rp1-cfe/rp1_cfe duplicate detected, nothing to do."
+          fi
+
+      # ─────────────────────────────────────────────────────────────────────
+      # Decide what actually needs compiling.  ${LINUX_SRC}/.config is the
+      # exact config HAOS builds this board's kernel with, so a module that is
+      # already =m there is shipped as a .ko in the HAOS image and one that is
+      # =y is built into vmlinux: neither needs to be rebuilt.  A module that
+      # is present but whose config differs has to be reshipped.
+      # ─────────────────────────────────────────────────────────────────────
+      - name: Backport IT8607E support
+        if: steps.precheck.outputs.should_build == 'true'
+        run: python3 scripts/backport_it8607.py "$LINUX_SRC"
+
+      - name: Plan module build status
+        id: plan
+        if: steps.precheck.outputs.should_build == 'true'
+        env:
+          BOARD: ${{ matrix.board }}
+          VERSION: ${{ matrix.version }}
+        run: |
+          set -euo pipefail
+
+          python3 "${GITHUB_WORKSPACE}/scripts/modules_config.py" \
+            --board "${BOARD}" \
+            plan-status \
+            --kernel-config "${LINUX_SRC}/.config" \
+            --linux-src "${LINUX_SRC}" \
+            --version "${VERSION}" \
+            --json-out plan_status.json \
+            --summary-out "${GITHUB_STEP_SUMMARY}" \
+            --github-output "${GITHUB_OUTPUT}"
+
+          PLANNED=$(python3 -c "import json;print(','.join(json.load(open('plan_status.json'))['build']))")
+          echo "[INFO] Modules to build: '${PLANNED}'"
+          if [[ -z "${PLANNED}" ]]; then
+            echo "[INFO] Nothing to compile for ${VERSION}/${BOARD} – every requested"
+            echo "[INFO] module is already provided by the official HAOS distribution."
+          fi
+
+      # ─────────────────────────────────────────────────────────────────────
+      # 'make modules' builds every symbol that is =m, which for a HAOS kernel
+      # is the whole distribution module set.  Promote the HAOS-native ones to
+      # =y (then skipped by 'make modules') so only the modules selected by the
+      # plan above are compiled.
+      # ─────────────────────────────────────────────────────────────────────
+      - name: Leave HAOS-native modules out of the build
+        if: steps.precheck.outputs.should_build == 'true' && steps.plan.outputs.build_modules != ''
+        run: |
+          set -euo pipefail
+
+          HAOS_M_SYMS=$(grep -E '^[A-Z0-9_]+=m$' "${LINUX_SRC}/.config" \
+                          | cut -d= -f1 || true)
+          HAOS_M_COUNT=$(echo "${HAOS_M_SYMS}" | grep -c . || true)
+          echo "[INFO] ${HAOS_M_COUNT} CONFIG symbols are =m in the HAOS base kernel."
+
+          # Symbols of the modules we are about to build stay =m.
+          ALL_TARGET_M_SYMS=$(python3 "${GITHUB_WORKSPACE}/scripts/modules_config.py" \
+            --board "${{ matrix.board }}" config-assignments-json \
+            --only-modules "${{ steps.plan.outputs.build_modules }}" \
+            | python3 -c "import sys,json; d=json.load(sys.stdin); print(' '.join(e['symbol'] for e in d if e['value']=='m'))")
+
+          PROMOTED=0
+          KEPT=0
+          for sym in ${HAOS_M_SYMS}; do
+            if echo " ${ALL_TARGET_M_SYMS} " | grep -qF " ${sym} "; then
+              echo "[KEEP] ${sym}=m  (our build target)"
+              KEPT=$((KEPT + 1))
+              continue
+            fi
+            if grep -q "^${sym}=m$" "${LINUX_SRC}/.config"; then
+              sed -i "s/^${sym}=m\$/${sym}=y/" "${LINUX_SRC}/.config"
+              PROMOTED=$((PROMOTED + 1))
+            fi
+          done
+          echo "[INFO] Promoted ${PROMOTED} HAOS-native =m modules to =y."
+          echo "[INFO] Kept     ${KEPT} symbols as =m (our build targets)."
+
+      - name: Checkout lxin/quic (out-of-tree QUIC kernel module)
+        if: steps.precheck.outputs.should_build == 'true' && steps.plan.outputs.need_quic == 'true'
+        uses: actions/checkout@v7.0.1
+        with:
+          repository: lxin/quic
+          # renovate: datasource=git-refs packageName=https://github.com/lxin/quic
+          ref: 9bb938eb261d66fa6c83695426331a9e5e26b21d
+          path: lxin-quic
+          fetch-depth: 1
+
+      - name: Checkout openzfs/zfs (out-of-tree ZFS kernel module)
+        if: steps.precheck.outputs.should_build == 'true' && steps.plan.outputs.need_zfs == 'true'
+        uses: actions/checkout@v7.0.1
+        with:
+          repository: openzfs/zfs
+          # renovate: datasource=github-releases packageName=openzfs/zfs
+          ref: zfs-2.3.6
+          path: openzfs-zfs
+          fetch-depth: 1
+
+      # ─────────────────────────────────────────────────────────────────────
+      # Phase 1: Build base modules (no kernel source patching required)
+      # ─────────────────────────────────────────────────────────────────────
+      - name: Build base modules requested by the plan
+        if: steps.precheck.outputs.should_build == 'true' && steps.plan.outputs.base_build != ''
+        env:
+          ARCH: ${{ steps.arch.outputs.ARCH }}
+          CROSS_COMPILE: ${{ steps.arch.outputs.CROSS_COMPILE }}
+        run: |
+          set -euo pipefail
+
+          # Patch config for base (non-patched) modules only.
+          BASE_MODS="${{ steps.plan.outputs.base_build }}"
+          echo "[INFO] Patching config for base modules: ${BASE_MODS}"
+          bash "${GITHUB_WORKSPACE}/scripts/patch_config.sh" \
+            "${LINUX_SRC}/.config" "${{ matrix.board }}" "" \
+            --only-modules "${BASE_MODS}" --force
+
+          make -C "${LINUX_SRC}" \
+            ARCH="${ARCH}" \
+            CROSS_COMPILE="${CROSS_COMPILE}" \
+            olddefconfig \
+            2>&1 | tail -30
+
+          # Resolve Buildroot cross-compiler.
+          OS_DIR="${GITHUB_WORKSPACE}/operating-system"
+          case "${ARCH}" in
+            arm64) MODULE_CROSS_COMPILE="${OS_DIR}/output/host/bin/aarch64-buildroot-linux-gnu-" ;;
+            x86)   MODULE_CROSS_COMPILE="${OS_DIR}/output/host/bin/x86_64-buildroot-linux-gnu-" ;;
+            *)     MODULE_CROSS_COMPILE="${CROSS_COMPILE}" ;;
+          esac
+          if [[ ! -x "${MODULE_CROSS_COMPILE}gcc" ]]; then
+            MODULE_CROSS_COMPILE="${CROSS_COMPILE}"
+          fi
+          echo "[INFO] Module build CROSS_COMPILE=${MODULE_CROSS_COMPILE}"
+
+          echo "[INFO] Running 'make modules_prepare' for kernel module build ..."
+          make -C "${LINUX_SRC}" \
+            ARCH="${ARCH}" \
+            CROSS_COMPILE="${MODULE_CROSS_COMPILE}" \
+            modules_prepare \
+            2>&1 | tail -60
+
+          echo "[INFO] Building base kernel modules ..."
+          make -C "${LINUX_SRC}" \
+            ARCH="${ARCH}" \
+            KBUILD_MODPOST_WARN=1 \
+            CROSS_COMPILE="${MODULE_CROSS_COMPILE}" \
+            modules \
+            2>&1 | tail -100
+
+      # ─────────────────────────────────────────────────────────────────────
+      # Phase 2: Build patched modules (one at a time, continue on error)
+      # ─────────────────────────────────────────────────────────────────────
+      - name: Integrate and build quic module
+        id: build-quic
+        if: steps.precheck.outputs.should_build == 'true' && steps.plan.outputs.need_quic == 'true'
+        continue-on-error: true
+        env:
+          ARCH: ${{ steps.arch.outputs.ARCH }}
+          CROSS_COMPILE: ${{ steps.arch.outputs.CROSS_COMPILE }}
+        run: |
+          set -euo pipefail
+
+          echo "[INFO] Integrating QUIC out-of-tree module from lxin/quic ..."
+          QUIC_MODULES_SRC="${GITHUB_WORKSPACE}/lxin-quic/modules"
+
+          cp -r "${QUIC_MODULES_SRC}/include/." "${LINUX_SRC}/include/"
+          cp -r "${QUIC_MODULES_SRC}/net/quic" "${LINUX_SRC}/net/"
+          sed -i '/LINUXINCLUDE.*ROOTDIR/d' "${LINUX_SRC}/net/quic/Makefile"
+
+          # Stable 6.18.y backported two mainline changes early:
+          # - ipv6_fl_list moved from ipv6_pinfo to inet_sock (mainline 6.19)
+          # - proto->recvmsg dropped addr_len 5-arg -> 4-arg (mainline 7.1)
+          # lxin/quic guards for 6.19 / 7.1, so it picks the old layout on
+          # 6.18.52 (HAOS 18.3) and fails. Feature-detect the actual kernel
+          # headers and force the new path when present (version-agnostic,
+          # keeps old kernels working).
+          if grep -q "ipv6_fl_list" "${LINUX_SRC}/include/net/inet_sock.h"; then
+            sed -i 's/#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 19, 0)/#if 1/' \
+              "${LINUX_SRC}/net/quic/socket.c"
+            echo "[INFO] Patched net/quic/socket.c: force inet_sock.ipv6_fl_list path (6.18 stable backport)"
+          fi
+          if ! grep -F -A3 '(*recvmsg)' "${LINUX_SRC}/include/net/sock.h" | grep -q "addr_len"; then
+            sed -i 's/#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 1, 0)/#if 1/' \
+              "${LINUX_SRC}/net/quic/socket.c"
+            echo "[INFO] Patched net/quic/socket.c: force 4-arg recvmsg path (6.18 stable backport)"
+          fi
+
+          grep -qE '^obj-\$\(CONFIG_IP_QUIC\)' "${LINUX_SRC}/net/Makefile" || \
+            echo 'obj-$(CONFIG_IP_QUIC) += quic/' >> "${LINUX_SRC}/net/Makefile"
+          grep -qF 'source "net/quic/Kconfig"' "${LINUX_SRC}/net/Kconfig" || \
+            echo 'source "net/quic/Kconfig"' >> "${LINUX_SRC}/net/Kconfig"
+
+          echo "[INFO] QUIC source integrated. Patching config and building ..."
+
+          bash "${GITHUB_WORKSPACE}/scripts/patch_config.sh" \
+            "${LINUX_SRC}/.config" "${{ matrix.board }}" "" \
+            --only-modules quic --force
+
+          make -C "${LINUX_SRC}" \
+            ARCH="${ARCH}" \
+            CROSS_COMPILE="${CROSS_COMPILE}" \
+            olddefconfig \
+            2>&1 | tail -30
+
+          OS_DIR="${GITHUB_WORKSPACE}/operating-system"
+          case "${ARCH}" in
+            arm64) MODULE_CROSS_COMPILE="${OS_DIR}/output/host/bin/aarch64-buildroot-linux-gnu-" ;;
+            x86)   MODULE_CROSS_COMPILE="${OS_DIR}/output/host/bin/x86_64-buildroot-linux-gnu-" ;;
+            *)     MODULE_CROSS_COMPILE="${CROSS_COMPILE}" ;;
+          esac
+          [[ -x "${MODULE_CROSS_COMPILE}gcc" ]] || MODULE_CROSS_COMPILE="${CROSS_COMPILE}"
+
+          echo "[INFO] Running 'make modules_prepare' for QUIC module build ..."
+          make -C "${LINUX_SRC}" \
+            ARCH="${ARCH}" \
+            CROSS_COMPILE="${MODULE_CROSS_COMPILE}" \
+            modules_prepare \
+            2>&1 | tail -60
+
+          make -C "${LINUX_SRC}" \
+            ARCH="${ARCH}" \
+            KBUILD_MODPOST_WARN=1 \
+            CROSS_COMPILE="${MODULE_CROSS_COMPILE}" \
+            modules \
+            2>&1 | tail -100
+
+          echo "[INFO] QUIC module built successfully."
+
+      - name: Integrate and build zfs module
+        id: build-zfs
+        if: steps.precheck.outputs.should_build == 'true' && steps.plan.outputs.need_zfs == 'true'
+        continue-on-error: true
+        env:
+          ARCH: ${{ steps.arch.outputs.ARCH }}
+          CROSS_COMPILE: ${{ steps.arch.outputs.CROSS_COMPILE }}
+        run: |
+          set -euo pipefail
+
+          # Resolve Buildroot cross-compiler for ZFS build.
+          OS_DIR="${GITHUB_WORKSPACE}/operating-system"
+          case "${ARCH}" in
+            arm64) MODULE_CROSS_COMPILE="${OS_DIR}/output/host/bin/aarch64-buildroot-linux-gnu-" ;;
+            x86)   MODULE_CROSS_COMPILE="${OS_DIR}/output/host/bin/x86_64-buildroot-linux-gnu-" ;;
+            *)     MODULE_CROSS_COMPILE="${CROSS_COMPILE}" ;;
+          esac
+          [[ -x "${MODULE_CROSS_COMPILE}gcc" ]] || MODULE_CROSS_COMPILE="${CROSS_COMPILE}"
+
+          # ZFS configure needs utsrelease.h from 'make prepare'.
+          echo "[INFO] Running 'make prepare' for ZFS configure ..."
+          make -C "${LINUX_SRC}" \
+            ARCH="${ARCH}" \
+            CROSS_COMPILE="${MODULE_CROSS_COMPILE}" \
+            prepare \
+            2>&1 | tail -60
+
+          echo "[INFO] Integrating ZFS out-of-tree module from openzfs/zfs ..."
+          ZFS_SRC="${GITHUB_WORKSPACE}/openzfs-zfs"
+
+          cd "${ZFS_SRC}"
+
+          ./autogen.sh
+
+          ./configure \
+            --with-linux="${LINUX_SRC}" \
+            --with-linux-obj="${LINUX_SRC}" \
+            --with-config=kernel \
+            --enable-linux-builtin
+
+          # Force-disable GPL-only symbol probes in zfs_config.h.
+          ZFS_CFG_H="${ZFS_SRC}/zfs_config.h"
+          if [[ -f "${ZFS_CFG_H}" ]]; then
+            for sym in \
+              HAVE_DECLARE_EVENT_CLASS \
+              HAVE_KERNEL_FPU \
+              HAVE_UNDERSCORE_KERNEL_FPU \
+              HAVE_KERNEL_NEON \
+              KERNEL_EXPORTS_X86_FPU
+            do
+              sed -i "s|^#define ${sym} .*|/* #undef ${sym} */|" "${ZFS_CFG_H}" || true
+            done
+
+            has_exports=0
+            has_internal=0
+            grep -q '^#define KERNEL_EXPORTS_X86_FPU\b' "${ZFS_CFG_H}" && has_exports=1 || true
+            grep -q '^#define HAVE_KERNEL_FPU_INTERNAL\b' "${ZFS_CFG_H}" && has_internal=1 || true
+
+            if [[ "${has_exports}" -eq 1 && "${has_internal}" -eq 1 ]]; then
+              sed -i 's|^#define KERNEL_EXPORTS_X86_FPU .*|/* #undef KERNEL_EXPORTS_X86_FPU */|' "${ZFS_CFG_H}" || true
+              has_exports=0
+            fi
+
+            if [[ "${has_exports}" -eq 0 && "${has_internal}" -eq 0 ]]; then
+              echo '#define HAVE_KERNEL_FPU_INTERNAL 1' >> "${ZFS_CFG_H}"
+            fi
+          fi
+
+          ./copy-builtin "${LINUX_SRC}"
+
+          echo "[INFO] ZFS source integrated. Patching config and building ..."
+
+          cd "${GITHUB_WORKSPACE}"
+
+          bash "${GITHUB_WORKSPACE}/scripts/patch_config.sh" \
+            "${LINUX_SRC}/.config" "${{ matrix.board }}" "" \
+            --only-modules zfs --force
+
+          make -C "${LINUX_SRC}" \
+            ARCH="${ARCH}" \
+            CROSS_COMPILE="${MODULE_CROSS_COMPILE}" \
+            olddefconfig \
+            2>&1 | tail -30
+
+          echo "[INFO] Running 'make modules_prepare' for ZFS module build ..."
+          make -C "${LINUX_SRC}" \
+            ARCH="${ARCH}" \
+            CROSS_COMPILE="${MODULE_CROSS_COMPILE}" \
+            modules_prepare \
+            2>&1 | tail -60
+
+          make -C "${LINUX_SRC}" \
+            ARCH="${ARCH}" \
+            KBUILD_MODPOST_WARN=1 \
+            CROSS_COMPILE="${MODULE_CROSS_COMPILE}" \
+            modules \
+            2>&1 | tail -100
+
+          echo "[INFO] ZFS module built successfully."
+
+      # ─────────────────────────────────────────────────────────────────────
+      # Phase 3: Write build manifest (records which patched modules failed)
+      # ─────────────────────────────────────────────────────────────────────
+      - name: Write build manifest
+        if: steps.precheck.outputs.should_build == 'true'
+        run: |
+          set -euo pipefail
+
+          VERSION="${{ matrix.version }}"
+          BOARD="${{ matrix.board }}"
+          OUT_DIR="output_modules/${VERSION}/${BOARD}"
+          mkdir -p "${OUT_DIR}"
+
+          QUIC_OUTCOME="${{ steps.build-quic.outcome }}"
+          ZFS_OUTCOME="${{ steps.build-zfs.outcome }}"
+
+          echo "[INFO] Patched module outcomes: quic=${QUIC_OUTCOME}, zfs=${ZFS_OUTCOME}"
+
+          python3 "${GITHUB_WORKSPACE}/scripts/modules_config.py" \
+            write-manifest \
+            --plan plan_status.json \
+            --version "${VERSION}" \
+            --board "${BOARD}" \
+            --quic-outcome "${QUIC_OUTCOME}" \
+            --zfs-outcome "${ZFS_OUTCOME}" \
+            --output "${OUT_DIR}/build_manifest_${BOARD}.json"
+
+      # ─────────────────────────────────────────────────────────────────────
+      # Artifact collection
+      # ─────────────────────────────────────────────────────────────────────
+
+      - name: Extract and rename .ko files
+        if: steps.precheck.outputs.should_build == 'true' && steps.plan.outputs.build_modules != ''
+        run: |
+          VERSION="${{ matrix.version }}"
+          BOARD="${{ matrix.board }}"
+          OUT_DIR="output_modules/${VERSION}/${BOARD}"
+          python3 scripts/collect_module_artifacts.py \
+            --linux-src "${LINUX_SRC}" \
+            --board "${BOARD}" \
+            --version "${VERSION}" \
+            --output-dir "${OUT_DIR}" \
+            --only-modules "${{ steps.plan.outputs.build_modules }}"
+
+      - name: Fail if no modules were produced
+        if: steps.precheck.outputs.should_build == 'true'
+        run: |
+          VERSION="${{ matrix.version }}"
+          BOARD="${{ matrix.board }}"
+          OUT_DIR="output_modules/${VERSION}/${BOARD}"
+
+          COUNT=$(find "${OUT_DIR}" -maxdepth 1 -type f -name '*.ko' 2>/dev/null | wc -l)
+          if [[ "${COUNT}" -eq 0 ]]; then
+            # The plan already established what has to be compiled.  Nothing to
+            # ship is only acceptable when every requested module is provided
+            # by the official distribution for this board.
+            if [[ "${{ steps.plan.outputs.all_skipped }}" == "true" ]]; then
+              echo "[INFO] All requested modules for ${VERSION}/${BOARD} are"
+              echo "[INFO] already provided by the official HAOS distribution."
+              exit 0
+            fi
+
+            echo "[ERROR] No .ko modules were produced for ${VERSION}/${BOARD}"
+            echo "[ERROR] although the plan requested: ${{ steps.plan.outputs.build_modules }}"
+            exit 1
+          fi
+
+          echo "[INFO] Produced ${COUNT} module(s) for ${VERSION}/${BOARD}."
+
+      - name: Upload modules as workflow artifacts
+        if: steps.precheck.outputs.should_build == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: modules-${{ matrix.version }}-${{ matrix.board }}
+          path: |
+            output_modules/${{ matrix.version }}/${{ matrix.board }}/*.ko
+            output_modules/${{ matrix.version }}/${{ matrix.board }}/build_manifest_*.json
+          if-no-files-found: warn
+
