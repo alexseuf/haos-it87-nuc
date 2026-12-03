@@ -42,3 +42,55 @@ replace_once("case IT8603E_DEVID:", "case IT8607E_DEVID:\n\t\tsio_data->type = i
 replace_once("} else if (sio_data->type == it8603) {", "} else if (sio_data->type == it8603 || sio_data->type == it8607) {")
 p.write_text(s)
 print("IT8607E backport applied; hardware operation remains untested")
+
+# Diagnostic A: log initialization writes and snapshots, without changing
+# the existing initialization policy. Only IT8607E is instrumented.
+def instrument():
+    global s
+    anchor = "static void it87_init_device(struct platform_device *pdev)"
+    helper = r'''
+static void it8607_diag_snapshot(struct it87_data *data, const char *phase)
+{
+    int i, lo, hi;
+    if (data->type != it8607)
+        return;
+    pr_info("it8607-diag %s config=%02x fan_main=%02x fan_ctl=%02x fan_div=%02x fan16=%02x\n",
+            phase, it87_read_value(data, IT87_REG_CONFIG),
+            it87_read_value(data, IT87_REG_FAN_MAIN_CTRL),
+            it87_read_value(data, IT87_REG_FAN_CTL),
+            it87_read_value(data, IT87_REG_FAN_DIV),
+            it87_read_value(data, IT87_REG_FAN_16BIT));
+    for (i = 0; i < 2; i++) {
+        lo = it87_read_value(data, IT87_REG_FAN[i]);
+        hi = it87_read_value(data, IT87_REG_FANX[i]);
+        pr_info("it8607-diag %s fan%d raw=%02x:%02x pwm=%02x\n",
+                phase, i + 1, hi, lo,
+                it87_read_value(data, IT87_REG_PWM[i]));
+    }
+}
+
+'''
+    replace_once(anchor, helper + anchor)
+    for call, phase in (
+        ("it87_check_limit_regs(data);", "limits"),
+        ("it87_check_voltage_monitors_reset(data);", "voltage"),
+        ("it87_check_tachometers_reset(pdev);", "tachometer"),
+        ("it87_check_tachometers_16bit_mode(pdev);", "tach16"),
+        ("it87_start_monitoring(data);", "monitor"),
+    ):
+        start = s.index(anchor)
+        end = s.index("\n}", start)
+        body = s[start:end]
+        old = "\t" + call
+        if body.count(old) != 1:
+            raise SystemExit("Unexpected init layout: " + call)
+        body = body.replace(old, '\tit8607_diag_snapshot(data, "before-' + phase + '");\n' + old + '\n\tit8607_diag_snapshot(data, "after-' + phase + '");', 1)
+        s = s[:start] + body + s[end:]
+    old = "static void it87_write_value(struct it87_data *data, u8 reg, u8 value)\n{"
+    replace_once(old, old + r'''
+    if (data->type == it8607)
+        pr_info("it8607-diag write reg=%02x value=%02x\n", reg, value);
+''')
+instrument()
+p.write_text(s)
+print("IT8607E diagnostic A instrumentation applied")
