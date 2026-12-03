@@ -122,17 +122,19 @@ def main():
                         subprocess.run(["insmod", str(paths[name])], check=True)
                         owned.append(name)
         settings = broker()
-        client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=PREFIX)
+        modern = hasattr(mqtt, "CallbackAPIVersion")
+        client = (mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=PREFIX)
+                  if modern else mqtt.Client(client_id=PREFIX))
         if settings.get("username"):
             client.username_pw_set(settings["username"], settings.get("password"))
         client.will_set(PREFIX + "/availability", "offline", qos=1, retain=True)
         connected = threading.Event()
-        def on_connect(client, userdata, flags, reason_code, properties):
-            if not reason_code.is_failure:
+        def on_connect(client, userdata, flags, reason_code, properties=None):
+            if reason_code == 0:
                 connected.set()
             else:
                 print("MQTT connection refused:", reason_code)
-        def on_disconnect(client, userdata, flags, reason_code, properties):
+        def on_disconnect(client, userdata, *args):
             connected.clear()
         client.on_connect = on_connect
         client.on_disconnect = on_disconnect
