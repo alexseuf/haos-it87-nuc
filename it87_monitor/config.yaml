@@ -1,11 +1,13 @@
 name: IT87 Hardware Monitor
-version: "0.1.0"
+version: "0.1.1"
 slug: it87_monitor
 description: Experimental read-only IT8607E monitoring for HAOS
 arch:
   - amd64
 startup: application
 boot: manual
+stage: experimental
+hassio_api: true
 init: false
 privileged:
   - SYS_MODULE
