@@ -1,0 +1,3 @@
+# Experimental IT87 monitor
+
+Manual start only. Module loading disabled by default. Requires explicit approval, SYS_MODULE and an unconfined add-on. Do not enable on production systems without a recovery plan. Only the tested HAOS 18.4 / 6.18.58-haos x86_64 release is allowlisted initially. No PWM writes or forced module parameters. MQTT Discovery uses raw channel names until board mapping is verified. Stop unloads only modules loaded by this process. Kernel crash or forced termination may prevent cleanup. No host filesystem modification. Add-on runtime and MQTT integration still require testing.
