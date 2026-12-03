@@ -1,5 +1,5 @@
 name: IT87 Hardware Monitor
-version: "0.1.1"
+version: "0.1.2"
 slug: it87_monitor
 description: Experimental read-only IT8607E monitoring for HAOS
 arch:
