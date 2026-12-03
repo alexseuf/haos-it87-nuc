@@ -130,7 +130,10 @@ def main():
                     if not loaded(name):
                         subprocess.run(["insmod", str(paths[name])], check=True)
                         owned.append(name)
-        settings = broker()
+        settings = ({"host": options["mqtt_host"], "port": options.get("mqtt_port", 1883),
+                     "username": options.get("mqtt_username"), "password": options.get("mqtt_password")}
+                    if options.get("mqtt_host") else broker())
+        print("MQTT broker:", settings["host"], settings["port"])
         modern = hasattr(mqtt, "CallbackAPIVersion")
         client = (mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=PREFIX)
                   if modern else mqtt.Client(client_id=PREFIX))
