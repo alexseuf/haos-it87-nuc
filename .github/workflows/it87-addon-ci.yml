@@ -1,0 +1,27 @@
+name: IT87 add-on CI
+on:
+  push:
+    branches: [it87-addon]
+    paths:
+      - 'it87_monitor/**'
+      - '.github/workflows/it87-addon-ci.yml'
+  pull_request:
+    paths:
+      - 'it87_monitor/**'
+      - '.github/workflows/it87-addon-ci.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build add-on
+        run: docker build -t it87-monitor:test it87_monitor
+      - name: Syntax check and unit tests
+        run: |
+          docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges -v "$PWD/it87_monitor:/tests:ro" -w /tests -e PYTHONDONTWRITEBYTECODE=1 it87-monitor:test python3 -m unittest -v test_monitor
+      - name: Verify release checksums and vermagic without loading
+        run: |
+          docker run --rm --cap-drop ALL --security-opt no-new-privileges it87-monitor:test python3 -c 'import sys,tempfile; sys.path.insert(0,"/"); import monitor; d=tempfile.TemporaryDirectory(); print(monitor.prepare(d.name))'
