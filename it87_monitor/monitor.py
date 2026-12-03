@@ -82,6 +82,15 @@ def broker():
         return json.load(response)["data"]
 
 
+def publish_checked(client, topic, payload, retain=False):
+    info = client.publish(topic, payload, qos=1, retain=retain)
+    if info.rc != mqtt.MQTT_ERR_SUCCESS:
+        raise RuntimeError(f"MQTT publish failed: {topic}: {info.rc}")
+    info.wait_for_publish(timeout=10)
+    if not info.is_published():
+        raise RuntimeError(f"MQTT PUBACK timeout: {topic}")
+
+
 def publish(client, key, value, unit=None, device_class=None):
     topic = PREFIX + "/" + key
     config = {"name": key, "unique_id": PREFIX + "_" + key,
@@ -92,9 +101,9 @@ def publish(client, key, value, unit=None, device_class=None):
         config.update(unit_of_measurement=unit, state_class="measurement")
     if device_class:
         config["device_class"] = device_class
-    client.publish("homeassistant/sensor/" + PREFIX + "/" + key + "/config",
-                   json.dumps(config), qos=1, retain=True)
-    client.publish(topic, str(value), qos=1, retain=False)
+    publish_checked(client, "homeassistant/sensor/" + PREFIX + "/" + key + "/config",
+                    json.dumps(config), retain=True)
+    publish_checked(client, topic, str(value))
 
 
 def main():
@@ -154,8 +163,8 @@ def main():
                 raise RuntimeError("No IT8607 sensor readings after module load")
             for key, value, unit, cls in readings:
                 publish(client, key, value, unit, cls)
-            client.publish(PREFIX + "/availability", "online", qos=1, retain=True)
-            print("Published", len(readings), "hardware readings")
+            publish_checked(client, PREFIX + "/availability", "online", retain=True)
+            print("Broker acknowledged discovery and state for", len(readings), "hardware readings")
             STOP.wait(INTERVAL)
     finally:
         if client:
