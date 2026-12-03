@@ -20,6 +20,7 @@ MODULES = (
     ("it87", "it87", "9a11207af460f117a52e5371843f0256aee7fa924d16ad39cd6290d41732a7b5"),
 )
 STOP = threading.Event()
+INTERVAL = 60
 PREFIX = "haos_it87"
 PATTERN = re.compile(r"(temp|fan|in)([0-9]+)_input|pwm([0-9]+)")
 
@@ -85,6 +86,7 @@ def publish(client, key, value, unit=None, device_class=None):
     topic = PREFIX + "/" + key
     config = {"name": key, "unique_id": PREFIX + "_" + key,
               "state_topic": topic, "availability_topic": PREFIX + "/availability",
+              "expire_after": 3 * INTERVAL,
               "device": {"identifiers": [PREFIX], "name": "IT8607E Hardware Monitor"}}
     if unit:
         config.update(unit_of_measurement=unit, state_class="measurement")
@@ -96,11 +98,17 @@ def publish(client, key, value, unit=None, device_class=None):
 
 
 def main():
+    global INTERVAL
     options = json.loads(Path("/data/options.json").read_text())
+    INTERVAL = int(options["interval"])
+    if not 10 <= INTERVAL <= 3600:
+        raise ValueError("Invalid interval")
     owned = []
     client = None
     try:
         if options["enable_module_loading"]:
+            if STOP.is_set():
+                return
             if not compatible():
                 raise RuntimeError("Unsupported kernel or architecture; refusing module load")
             if Path("/proc/sys/kernel/modules_disabled").read_text().strip() != "0":
@@ -108,6 +116,8 @@ def main():
             with tempfile.TemporaryDirectory() as directory:
                 paths = prepare(directory)
                 for name, _, _ in MODULES:
+                    if STOP.is_set():
+                        return
                     if not loaded(name):
                         subprocess.run(["insmod", str(paths[name])], check=True)
                         owned.append(name)
@@ -125,7 +135,7 @@ def main():
             for key, value, unit, cls in sensors():
                 publish(client, key, value, unit, cls)
             client.publish(PREFIX + "/availability", "online", qos=1, retain=True)
-            STOP.wait(int(options["interval"]))
+            STOP.wait(INTERVAL)
     finally:
         if client:
             try:
