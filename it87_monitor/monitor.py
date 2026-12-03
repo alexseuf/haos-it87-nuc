@@ -94,7 +94,7 @@ def publish(client, key, value, unit=None, device_class=None):
         config["device_class"] = device_class
     client.publish("homeassistant/sensor/" + PREFIX + "/" + key + "/config",
                    json.dumps(config), qos=1, retain=True)
-    client.publish(topic, str(value), qos=1, retain=True)
+    client.publish(topic, str(value), qos=1, retain=False)
 
 
 def main():
@@ -126,15 +126,34 @@ def main():
         if settings.get("username"):
             client.username_pw_set(settings["username"], settings.get("password"))
         client.will_set(PREFIX + "/availability", "offline", qos=1, retain=True)
+        connected = threading.Event()
+        def on_connect(client, userdata, flags, reason_code, properties):
+            if not reason_code.is_failure:
+                connected.set()
+            else:
+                print("MQTT connection refused:", reason_code)
+        def on_disconnect(client, userdata, flags, reason_code, properties):
+            connected.clear()
+        client.on_connect = on_connect
+        client.on_disconnect = on_disconnect
         client.connect(settings["host"], int(settings["port"]), 60)
         client.loop_start()
+        if not connected.wait(15):
+            raise RuntimeError("MQTT connection not acknowledged")
+        print("MQTT connected; module loading enabled:", options["enable_module_loading"])
         while not STOP.is_set():
+            if not connected.wait(2):
+                continue
             publish(client, "kernel", platform.release())
             publish(client, "compatible", str(compatible()).lower())
             publish(client, "driver", "loaded" if loaded("it87") else "not loaded")
-            for key, value, unit, cls in sensors():
+            readings = list(sensors())
+            if options["enable_module_loading"] and not readings:
+                raise RuntimeError("No IT8607 sensor readings after module load")
+            for key, value, unit, cls in readings:
                 publish(client, key, value, unit, cls)
             client.publish(PREFIX + "/availability", "online", qos=1, retain=True)
+            print("Published", len(readings), "hardware readings")
             STOP.wait(INTERVAL)
     finally:
         if client:
