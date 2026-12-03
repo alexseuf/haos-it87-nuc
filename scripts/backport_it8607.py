@@ -88,8 +88,9 @@ static void it8607_diag_snapshot(struct it87_data *data, const char *phase)
         s = s[:start] + body + s[end:]
     old = "static void it87_write_value(struct it87_data *data, u8 reg, u8 value)\n{"
     replace_once(old, old + r'''
-    if (data->type == it8607)
-        pr_info("it8607-diag write reg=%02x value=%02x\n", reg, value);
+	if (data->type == it8607) {
+		pr_info("it8607-diag write reg=%02x value=%02x\n", reg, value);
+	}
 ''')
 instrument()
 p.write_text(s)
